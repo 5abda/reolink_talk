@@ -195,9 +195,15 @@ class BaichuanClient:
         ch_id: int | None = None,
         bc_enc: bool = False,
         message_class: str = "1464",
+        expect_reply: bool = True,
         **_kwargs,
     ) -> str:
-        """Send one Baichuan message and return the decrypted XML reply."""
+        """Send one Baichuan message and return the decrypted XML reply.
+
+        With expect_reply=False the message is written and flushed but no reply
+        is awaited (used for the talk-audio stream, cmd 202, which must be paced
+        by the wall clock, not throttled by a per-frame round-trip). Returns "".
+        """
         if self._writer is None or not self._alive:
             raise CannotConnect(f"{self.host}: not connected")
         if ch_id is None:
@@ -219,6 +225,13 @@ class BaichuanClient:
             enc = _xor(ext_b, ch_id) + _xor(body_b, ch_id)
         else:
             enc = self._aes(ext_b, True) + self._aes(body_b, True)
+        if not expect_reply:
+            try:
+                self._writer.write(header + enc + payload)
+                await self._writer.drain()
+            except OSError as err:
+                raise CannotConnect(f"{self.host}: {err}") from err
+            return ""
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._futures[(cmd_id, mid)] = fut
         try:

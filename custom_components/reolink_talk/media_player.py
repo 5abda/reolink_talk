@@ -30,6 +30,9 @@ from .talk import TalkError, TalkSession
 
 _LOGGER = logging.getLogger(__name__)
 READ_CHUNK = 4096
+# A clip left paused this long is stopped cleanly (ffmpeg killed, talk session
+# reset, camera lock released) so a forgotten pause can't hold the camera.
+PAUSE_TIMEOUT = 30.0
 
 
 async def async_setup_entry(
@@ -71,6 +74,7 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
         self._channel = channel
         self._http = data.http
         self._task: asyncio.Task | None = None
+        self._pause_timer: asyncio.Task | None = None
         self._pause_event = asyncio.Event()
         self._pause_event.set()
         self._attr_state = MediaPlayerState.IDLE
@@ -126,6 +130,7 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
         self.async_write_ha_state()
 
     async def async_media_stop(self) -> None:
+        self._cancel_pause_timer()
         self._pause_event.set()  # unblock the streamer so it can unwind
         await self._cancel()
 
@@ -134,12 +139,35 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
             self._pause_event.clear()
             self._attr_state = MediaPlayerState.PAUSED
             self.async_write_ha_state()
+            # Don't let a forgotten pause hold the camera's talk session open.
+            self._cancel_pause_timer()
+            self._pause_timer = self.hass.async_create_background_task(
+                self._pause_timeout(), f"reolink_talk pause timeout {self.entity_id}"
+            )
 
     async def async_media_play(self) -> None:
         if self._task and not self._task.done():
+            self._cancel_pause_timer()
             self._pause_event.set()
             self._attr_state = MediaPlayerState.PLAYING
             self.async_write_ha_state()
+
+    def _cancel_pause_timer(self) -> None:
+        timer, self._pause_timer = self._pause_timer, None
+        if timer and not timer.done():
+            timer.cancel()
+
+    async def _pause_timeout(self) -> None:
+        try:
+            await asyncio.sleep(PAUSE_TIMEOUT)
+        except asyncio.CancelledError:
+            return
+        # Clear the handle first so async_media_stop won't try to cancel us.
+        self._pause_timer = None
+        _LOGGER.info(
+            "%s: paused for %.0fs, stopping playback", self.entity_id, PAUSE_TIMEOUT
+        )
+        await self.async_media_stop()
 
     async def async_play_media(
         self, media_type: MediaType | str, media_id: str, **kwargs: Any
@@ -160,6 +188,7 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
         await self._cancel()
 
     async def _cancel(self) -> None:
+        self._cancel_pause_timer()
         self._pause_event.set()  # ensure a paused streamer can observe the cancel
         task, self._task = self._task, None
         if task and not task.done():

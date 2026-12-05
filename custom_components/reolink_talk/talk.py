@@ -236,12 +236,15 @@ class TalkSession:
             await self._reset()
 
     async def _send_frames(self, payload: bytes) -> None:
+        # Fire-and-forget: the audio stream is paced by the wall clock below, so
+        # we must not block on a per-frame round-trip to the camera (that RTT
+        # jitter is what made playback speed up and slow down).
         await self._bc.send(
             cmd_id=CMD_TALK_DATA,
             extension=binary_extension_xml(self._channel),
             payload=payload,
             ch_id=self._ch_id,
-            retry=0,
+            expect_reply=False,
         )
 
     async def stream_pcm(

@@ -25,7 +25,12 @@ its own discovery. You can run both at once.
   the real-time pacing clock and stops feeding frames (the camera plays out its
   ~0.5 s buffer, then is silent); resume continues from the same spot with no
   burst; stop ends immediately and resets the talk session — including while
-  paused.
+  paused. A clip left paused for 30 s is stopped cleanly on its own (ffmpeg
+  killed, talk session reset, camera freed) so a forgotten pause can't hold the
+  camera.
+- **Constant playback rate.** Audio frames are fire-and-forget, paced purely by
+  the wall clock, so the stream doesn't speed up and slow down with network
+  round-trip jitter.
 - Audio of any format is transcoded by Home Assistant's ffmpeg to the camera's
   format and streamed live. Nothing goes through the cloud.
 
