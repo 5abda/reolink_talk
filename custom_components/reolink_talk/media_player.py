@@ -37,6 +37,9 @@ PAUSE_TIMEOUT = 30.0
 # camera connection down to unstick it. A normal stop/switch unwinds in
 # milliseconds; this only bites a wedged socket or a badly starved event loop.
 CANCEL_TIMEOUT = 8.0
+# How long to wait for a killed ffmpeg to be reaped. SIGKILL is immediate; the
+# bound just guarantees teardown can't hang here (and so can't strand the lock).
+PROC_KILL_TIMEOUT = 3.0
 
 
 async def async_setup_entry(
@@ -224,7 +227,12 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
                 with contextlib.suppress(Exception):
                     await self._data.client.drop()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
+                    await asyncio.wait_for(asyncio.shield(task), CANCEL_TIMEOUT)
+                if not task.done():
+                    _LOGGER.error(
+                        "%s: clip did not stop even after a connection reset",
+                        self.entity_id,
+                    )
                 self._session = None
                 handoff = False
         if not handoff:
@@ -260,6 +268,7 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
                 self._attr_state = MediaPlayerState.PLAYING
                 self._attr_media_content_id = url
                 self.async_write_ha_state()
+                _LOGGER.debug("%s: streaming %s", self.entity_id, url)
                 proc = await asyncio.create_subprocess_exec(
                     get_ffmpeg_manager(self.hass).binary,
                     "-hide_banner", "-loglevel", "error", "-nostdin",
@@ -289,15 +298,21 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
                     "%s: camera connection failed: %s", self.entity_id, err
                 )
             except asyncio.CancelledError:
+                _LOGGER.debug("%s: clip cancelled", self.entity_id)
                 raise  # _cancel() decides whether to keep or close the session
             finally:
                 if proc and proc.returncode is None:
                     proc.kill()
+                    # Bound the reap: if this ever hangs, the whole task hangs
+                    # and keeps holding the talk lock, blocking every later clip.
                     with contextlib.suppress(Exception):
-                        await proc.wait()
+                        await asyncio.wait_for(
+                            asyncio.shield(proc.wait()), PROC_KILL_TIMEOUT
+                        )
                 self._attr_state = MediaPlayerState.IDLE
                 self._attr_media_content_id = None
                 self.async_write_ha_state()
+                _LOGGER.debug("%s: clip finished, lock released", self.entity_id)
 
 
 async def _read_stdout(proc: asyncio.subprocess.Process) -> AsyncIterator[bytes]:
