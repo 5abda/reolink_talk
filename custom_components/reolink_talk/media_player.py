@@ -75,6 +75,11 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
         self._http = data.http
         self._task: asyncio.Task | None = None
         self._pause_timer: asyncio.Task | None = None
+        # The talk session is kept open across a back-to-back clip change so we
+        # never reset+reopen the camera's talk channel (an immediate reopen is
+        # rejected with 422 for several seconds). A new clip interrupts the
+        # current one with handoff=True, which leaves the session open for it.
+        self._session: TalkSession | None = None
         self._pause_event = asyncio.Event()
         self._pause_event.set()
         self._attr_state = MediaPlayerState.IDLE
@@ -178,7 +183,9 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
             )
             media_id = item.url
         url = async_process_play_media_url(self.hass, media_id)
-        await self._cancel()
+        # Interrupt any current clip but keep the talk session open, so the new
+        # clip streams straight onto it with no reset/reopen (which would 422).
+        await self._cancel(handoff=True)
         self._pause_event.set()  # start un-paused
         self._task = self.hass.async_create_background_task(
             self._play(url), f"reolink_talk play {self.entity_id}"
@@ -187,7 +194,9 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
     async def async_will_remove_from_hass(self) -> None:
         await self._cancel()
 
-    async def _cancel(self) -> None:
+    async def _cancel(self, handoff: bool = False) -> None:
+        """Stop the current clip. With handoff, leave the talk session open for
+        a replacement clip; otherwise close it."""
         self._cancel_pause_timer()
         self._pause_event.set()  # ensure a paused streamer can observe the cancel
         task, self._task = self._task, None
@@ -195,17 +204,36 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        if not handoff:
+            await self._close_session()
+
+    # --- talk session lifecycle ----------------------------------------
+    async def _ensure_session(self) -> TalkSession:
+        """Reuse the open talk session, or open a fresh one."""
+        if self._session is not None and self._session.is_open:
+            return self._session
+        session = TalkSession(self._data.client, self._channel)
+        await session.open()
+        self._session = session
+        return session
+
+    async def _close_session(self) -> None:
+        session, self._session = self._session, None
+        if session is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(session.close())
 
     # --- playback -------------------------------------------------------
     async def _play(self, url: str) -> None:
         client = self._data.client
-        # One talk at a time per device; a new clip waits for the previous one.
+        # One clip at a time per device; a new clip waits for the previous one.
         async with client.talk_lock:
-            session = TalkSession(client, self._channel)
             proc: asyncio.subprocess.Process | None = None
             try:
                 await client.ensure()
-                cfg = await session.open()
+                session = await self._ensure_session()
+                cfg = session.config
+                assert cfg is not None
                 self._attr_state = MediaPlayerState.PLAYING
                 self._attr_media_content_id = url
                 self.async_write_ha_state()
@@ -224,20 +252,22 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
                 if rc != 0:
                     err = (await proc.stderr.read()).decode(errors="replace").strip()
                     _LOGGER.error("ffmpeg failed for %s (rc=%s): %s", url, rc, err)
+                # Natural end: release the mic (a replacement clip would have
+                # cancelled us with handoff before reaching here).
+                await self._close_session()
             except TalkError as err:
+                await self._close_session()
                 raise HomeAssistantError(f"Camera refused talk: {err}") from err
             except BaichuanError as err:
+                await self._close_session()
                 raise HomeAssistantError(f"Camera connection failed: {err}") from err
             except asyncio.CancelledError:
-                raise
+                raise  # _cancel() decides whether to keep or close the session
             finally:
                 if proc and proc.returncode is None:
                     proc.kill()
                     with contextlib.suppress(Exception):
                         await proc.wait()
-                # Always send TalkReset, even on cancel/stop.
-                with contextlib.suppress(Exception):
-                    await asyncio.shield(session.close())
                 self._attr_state = MediaPlayerState.IDLE
                 self._attr_media_content_id = None
                 self.async_write_ha_state()

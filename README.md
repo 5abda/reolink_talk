@@ -31,6 +31,10 @@ its own discovery. You can run both at once.
 - **Constant playback rate.** Audio frames are fire-and-forget, paced purely by
   the wall clock, so the stream doesn't speed up and slow down with network
   round-trip jitter.
+- **Switch tracks instantly.** Playing a new clip while one is already playing
+  (or paused) interrupts it and starts the new one straight away — the talk
+  session is kept open and reused rather than reset and reopened, so there's no
+  several-second "camera busy" (422) gap.
 - Audio of any format is transcoded by Home Assistant's ffmpeg to the camera's
   format and streamed live. Nothing goes through the cloud.
 

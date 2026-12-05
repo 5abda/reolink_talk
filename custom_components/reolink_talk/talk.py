@@ -187,6 +187,10 @@ class TalkSession:
         self.config: AudioConfig | None = None
         self._open = False
 
+    @property
+    def is_open(self) -> bool:
+        return self._open
+
     async def get_ability(self) -> TalkAbility:
         xml = await self._bc.send(cmd_id=CMD_TALK_ABILITY, channel=self._channel)
         self.ability = TalkAbility.from_xml(xml)
