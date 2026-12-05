@@ -314,6 +314,15 @@ class BaichuanClient:
         self._alive = False
         self._logged_in = False
 
+    async def drop(self) -> None:
+        """Force the TCP session down now (no logout handshake).
+
+        Used to unstick a talk task wedged on the socket: tearing the
+        connection down makes its pending I/O error out. The next call to
+        ensure()/login() reconnects.
+        """
+        await self._teardown()
+
     async def close(self) -> None:
         if self._logged_in and self._alive:
             try:

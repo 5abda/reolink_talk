@@ -33,9 +33,10 @@ READ_CHUNK = 4096
 # A clip left paused this long is stopped cleanly (ffmpeg killed, talk session
 # reset, camera lock released) so a forgotten pause can't hold the camera.
 PAUSE_TIMEOUT = 30.0
-# Upper bound on how long stopping/replacing a clip may take before we stop
-# waiting on it, so a slow teardown can't block a new clip or HA startup.
-CANCEL_TIMEOUT = 5.0
+# How long to wait for a clip to unwind cooperatively before we force the
+# camera connection down to unstick it. A normal stop/switch unwinds in
+# milliseconds; this only bites a wedged socket or a badly starved event loop.
+CANCEL_TIMEOUT = 8.0
 
 
 async def async_setup_entry(
@@ -205,15 +206,27 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
         task, self._task = self._task, None
         if task and not task.done():
             task.cancel()
-            # Bound the wait: a new clip (or HA shutdown) must never be held up
-            # by a clip that is slow to unwind. If it overruns, let it finish
-            # detached rather than block the caller.
             try:
                 await asyncio.wait_for(asyncio.shield(task), CANCEL_TIMEOUT)
-            except asyncio.TimeoutError:
-                _LOGGER.warning("%s: previous clip slow to stop", self.entity_id)
             except asyncio.CancelledError:
-                pass
+                pass  # task unwound (the normal, fast path)
+            except asyncio.TimeoutError:
+                # The clip won't unwind cooperatively (e.g. wedged on a dead
+                # socket, or the event loop is badly starved). Drop the camera
+                # connection so any pending I/O errors out, then wait for the
+                # task so it releases the talk lock -- never leave it detached
+                # holding the lock, or every later clip blocks on it forever.
+                # The session can't be reused after this, so the next clip
+                # reopens.
+                _LOGGER.warning(
+                    "%s: forcing stop of a stuck clip", self.entity_id
+                )
+                with contextlib.suppress(Exception):
+                    await self._data.client.drop()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+                self._session = None
+                handoff = False
         if not handoff:
             await self._close_session()
 
