@@ -33,6 +33,9 @@ READ_CHUNK = 4096
 # A clip left paused this long is stopped cleanly (ffmpeg killed, talk session
 # reset, camera lock released) so a forgotten pause can't hold the camera.
 PAUSE_TIMEOUT = 30.0
+# Upper bound on how long stopping/replacing a clip may take before we stop
+# waiting on it, so a slow teardown can't block a new clip or HA startup.
+CANCEL_TIMEOUT = 5.0
 
 
 async def async_setup_entry(
@@ -202,8 +205,15 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
         task, self._task = self._task, None
         if task and not task.done():
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            # Bound the wait: a new clip (or HA shutdown) must never be held up
+            # by a clip that is slow to unwind. If it overruns, let it finish
+            # detached rather than block the caller.
+            try:
+                await asyncio.wait_for(asyncio.shield(task), CANCEL_TIMEOUT)
+            except asyncio.TimeoutError:
+                _LOGGER.warning("%s: previous clip slow to stop", self.entity_id)
+            except asyncio.CancelledError:
+                pass
         if not handoff:
             await self._close_session()
 

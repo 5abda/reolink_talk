@@ -232,8 +232,13 @@ class TalkSession:
         raise TalkError(f"TalkConfig still busy after {BUSY_RETRIES} retries: {last}")
 
     async def _reset(self) -> None:
+        # Fire-and-forget: we don't need (and must not block teardown/cancel on)
+        # the camera's ack of a reset. Waiting for a reply here could stall for
+        # the full send timeout on a slow or busy camera.
         try:
-            await self._bc.send(cmd_id=CMD_TALK_RESET, channel=self._channel)
+            await self._bc.send(
+                cmd_id=CMD_TALK_RESET, channel=self._channel, expect_reply=False
+            )
         except Exception as err:  # noqa: BLE001 - best effort
             _LOGGER.debug("ch%s TalkReset failed: %s", self._channel, err)
 

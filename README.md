@@ -122,3 +122,6 @@ python3 tools/talk_cli.py --host <ip> --user admin --password '<pw>' song.mp3
   /22 are skipped.
 - Use the camera's **local** account, not the Reolink cloud login. Too many
   failed logins temporarily lock the account.
+- Stopping/replacing a clip is non-blocking (the talk reset is fire-and-forget
+  and the wait is bounded), so a clip playing or paused across a Home Assistant
+  restart won't stall startup.
