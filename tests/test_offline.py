@@ -57,7 +57,7 @@ def test_frame():
 ABILITY = """<?xml version="1.0" encoding="UTF-8" ?><body><TalkAbility version="1.1"><duplexList><duplex>FDX</duplex></duplexList><audioStreamModeList><audioStreamMode>followVideoStream</audioStreamMode></audioStreamModeList><audioConfigList><audioConfig><priority>0</priority><audioType>adpcm</audioType><sampleRate>16000</sampleRate><samplePrecision>16</samplePrecision><lengthPerEncoder>1024</lengthPerEncoder><soundTrack>mono</soundTrack></audioConfig></audioConfigList></TalkAbility></body>"""
 
 class ApiError(Exception):
-    def __init__(self, code): super().__init__(f"status {code}"); self.rspCode = code
+    def __init__(self, code): super().__init__(f"status {code}"); self.rsp_code = code  # match baichuan.ApiError
 
 class FakeBC:
     def __init__(self, busy=False): self.log = []; self.busy = busy

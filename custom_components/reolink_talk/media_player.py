@@ -256,11 +256,15 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
                 # cancelled us with handoff before reaching here).
                 await self._close_session()
             except TalkError as err:
+                # Runs as a detached background task, so log rather than raise
+                # (a raise here is only ever "never retrieved" noise).
                 await self._close_session()
-                raise HomeAssistantError(f"Camera refused talk: {err}") from err
+                _LOGGER.error("%s: camera refused talk: %s", self.entity_id, err)
             except BaichuanError as err:
                 await self._close_session()
-                raise HomeAssistantError(f"Camera connection failed: {err}") from err
+                _LOGGER.error(
+                    "%s: camera connection failed: %s", self.entity_id, err
+                )
             except asyncio.CancelledError:
                 raise  # _cancel() decides whether to keep or close the session
             finally:

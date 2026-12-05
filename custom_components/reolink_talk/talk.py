@@ -173,7 +173,10 @@ def adpcm_frame(block: bytes) -> bytes:
 
 
 def _rsp_code(err: Exception) -> int | None:
-    return getattr(err, "rspCode", None)
+    # baichuan.ApiError exposes the camera status as `rsp_code`; accept the
+    # legacy `rspCode` spelling too so a stray carrier can't slip the check.
+    code = getattr(err, "rsp_code", None)
+    return code if code is not None else getattr(err, "rspCode", None)
 
 
 class TalkSession:
@@ -215,7 +218,7 @@ class TalkSession:
                 self.config = cfg
                 self._open = True
                 return cfg
-            except Exception as err:  # ApiError carries rspCode
+            except Exception as err:  # ApiError carries rsp_code
                 if _rsp_code(err) != 422:
                     raise TalkError(f"TalkConfig rejected: {err}") from err
                 last = err
