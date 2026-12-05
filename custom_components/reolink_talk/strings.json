@@ -1,0 +1,30 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Reolink Talk",
+        "description": "Found {count} Reolink camera(s) on your network. Pick one to set up, or choose manual entry.",
+        "data": { "host": "Camera" }
+      },
+      "manual": {
+        "title": "Reolink Talk",
+        "description": "Enter the camera's address and its local account (not your Reolink cloud login). Each talk-capable channel becomes a media player for music, TTS and announcements.",
+        "data": {
+          "host": "Host or IP address",
+          "username": "Username",
+          "password": "Password",
+          "port": "Baichuan port",
+          "name": "Name (optional)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect. Check the host and that port 9000 is reachable.",
+      "invalid_auth": "Invalid username or password (use the camera's local account).",
+      "unknown": "Unexpected error."
+    },
+    "abort": {
+      "already_configured": "This device is already set up."
+    }
+  }
+}

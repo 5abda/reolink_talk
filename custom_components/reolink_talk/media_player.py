@@ -1,0 +1,220 @@
+"""Media players that play audio through Reolink camera speakers."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from collections.abc import AsyncIterator
+from typing import Any
+
+from homeassistant.components import media_source
+from homeassistant.components.ffmpeg import get_ffmpeg_manager
+from homeassistant.components.media_player import (
+    BrowseMedia,
+    MediaPlayerEntity,
+    MediaPlayerEntityFeature,
+    MediaPlayerState,
+    MediaType,
+    async_process_play_media_url,
+)
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+
+from . import ReolinkTalkData, ReolinkTalkEntry
+from .baichuan import BaichuanError
+from .const import DOMAIN
+from .talk import TalkError, TalkSession
+
+_LOGGER = logging.getLogger(__name__)
+READ_CHUNK = 4096
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: ReolinkTalkEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    data = entry.runtime_data
+    async_add_entities(
+        ReolinkTalkPlayer(hass, entry, data, channel) for channel in data.channels
+    )
+
+
+class ReolinkTalkPlayer(MediaPlayerEntity):
+    """A camera speaker as a media player (announce / play_media target)."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Speaker"
+    _attr_icon = "mdi:bullhorn"
+    _attr_media_content_type = MediaType.MUSIC
+    _BASE_FEATURES = (
+        MediaPlayerEntityFeature.PLAY_MEDIA
+        | MediaPlayerEntityFeature.BROWSE_MEDIA
+        | MediaPlayerEntityFeature.STOP
+        | MediaPlayerEntityFeature.PAUSE
+        | MediaPlayerEntityFeature.PLAY
+        | MediaPlayerEntityFeature.MEDIA_ANNOUNCE
+    )
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ReolinkTalkEntry,
+        data: ReolinkTalkData,
+        channel: int,
+    ) -> None:
+        self.hass = hass
+        self._data = data
+        self._channel = channel
+        self._http = data.http
+        self._task: asyncio.Task | None = None
+        self._pause_event = asyncio.Event()
+        self._pause_event.set()
+        self._attr_state = MediaPlayerState.IDLE
+
+        self._attr_supported_features = self._BASE_FEATURES
+        if channel in data.volumes:
+            self._attr_supported_features |= MediaPlayerEntityFeature.VOLUME_SET
+            self._attr_volume_level = data.volumes[channel] / 100
+
+        info = data.client.device_info
+        base_id = entry.unique_id or entry.entry_id
+        multi = int(info.get("channelNum", "1") or "1") > 1
+        dev_id = f"{base_id}_ch{channel}" if multi else base_id
+        dev_name = entry.title + (f" CH{channel + 1}" if multi else "")
+        self._attr_unique_id = f"{base_id}_ch{channel}_talk"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, dev_id)},
+            name=dev_name,
+            manufacturer="Reolink",
+            model=info.get("type"),
+            sw_version=info.get("firmVersion"),
+            configuration_url=f"http://{data.client.host}",
+        )
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    # --- browse ---------------------------------------------------------
+    async def async_browse_media(
+        self,
+        media_content_type: MediaType | str | None = None,
+        media_content_id: str | None = None,
+    ) -> BrowseMedia:
+        return await media_source.async_browse_media(
+            self.hass,
+            media_content_id,
+            content_filter=lambda item: item.media_content_type.startswith("audio/"),
+        )
+
+    # --- controls -------------------------------------------------------
+    async def async_set_volume_level(self, volume: float) -> None:
+        """Set the camera's speaker volume (0-100) via the HTTP API.
+
+        Software gain on the ADPCM stream is cancelled by the camera's AGC, so
+        the device volume is the real control.
+        """
+        try:
+            await self._http.set_volume(self._channel, round(volume * 100))
+        except Exception as err:  # noqa: BLE001
+            raise HomeAssistantError(f"Failed to set volume: {err}") from err
+        self._attr_volume_level = volume
+        self.async_write_ha_state()
+
+    async def async_media_stop(self) -> None:
+        self._pause_event.set()  # unblock the streamer so it can unwind
+        await self._cancel()
+
+    async def async_media_pause(self) -> None:
+        if self._task and not self._task.done():
+            self._pause_event.clear()
+            self._attr_state = MediaPlayerState.PAUSED
+            self.async_write_ha_state()
+
+    async def async_media_play(self) -> None:
+        if self._task and not self._task.done():
+            self._pause_event.set()
+            self._attr_state = MediaPlayerState.PLAYING
+            self.async_write_ha_state()
+
+    async def async_play_media(
+        self, media_type: MediaType | str, media_id: str, **kwargs: Any
+    ) -> None:
+        if media_source.is_media_source_id(media_id):
+            item = await media_source.async_resolve_media(
+                self.hass, media_id, self.entity_id
+            )
+            media_id = item.url
+        url = async_process_play_media_url(self.hass, media_id)
+        await self._cancel()
+        self._pause_event.set()  # start un-paused
+        self._task = self.hass.async_create_background_task(
+            self._play(url), f"reolink_talk play {self.entity_id}"
+        )
+
+    async def async_will_remove_from_hass(self) -> None:
+        await self._cancel()
+
+    async def _cancel(self) -> None:
+        self._pause_event.set()  # ensure a paused streamer can observe the cancel
+        task, self._task = self._task, None
+        if task and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    # --- playback -------------------------------------------------------
+    async def _play(self, url: str) -> None:
+        client = self._data.client
+        # One talk at a time per device; a new clip waits for the previous one.
+        async with client.talk_lock:
+            session = TalkSession(client, self._channel)
+            proc: asyncio.subprocess.Process | None = None
+            try:
+                await client.ensure()
+                cfg = await session.open()
+                self._attr_state = MediaPlayerState.PLAYING
+                self._attr_media_content_id = url
+                self.async_write_ha_state()
+                proc = await asyncio.create_subprocess_exec(
+                    get_ffmpeg_manager(self.hass).binary,
+                    "-hide_banner", "-loglevel", "error", "-nostdin",
+                    "-i", url,
+                    "-vn", "-ac", "1", "-ar", str(cfg.sample_rate),
+                    "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1",
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                await session.stream_pcm(_read_stdout(proc), self._pause_event)
+                rc = await proc.wait()
+                if rc != 0:
+                    err = (await proc.stderr.read()).decode(errors="replace").strip()
+                    _LOGGER.error("ffmpeg failed for %s (rc=%s): %s", url, rc, err)
+            except TalkError as err:
+                raise HomeAssistantError(f"Camera refused talk: {err}") from err
+            except BaichuanError as err:
+                raise HomeAssistantError(f"Camera connection failed: {err}") from err
+            except asyncio.CancelledError:
+                raise
+            finally:
+                if proc and proc.returncode is None:
+                    proc.kill()
+                    with contextlib.suppress(Exception):
+                        await proc.wait()
+                # Always send TalkReset, even on cancel/stop.
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(session.close())
+                self._attr_state = MediaPlayerState.IDLE
+                self._attr_media_content_id = None
+                self.async_write_ha_state()
+
+
+async def _read_stdout(proc: asyncio.subprocess.Process) -> AsyncIterator[bytes]:
+    assert proc.stdout is not None
+    while chunk := await proc.stdout.read(READ_CHUNK):
+        yield chunk
