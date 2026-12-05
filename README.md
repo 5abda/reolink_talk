@@ -37,6 +37,9 @@ its own discovery. You can run both at once.
   several-second "camera busy" (422) gap.
 - Audio of any format is transcoded by Home Assistant's ffmpeg to the camera's
   format and streamed live. Nothing goes through the cloud.
+- **Progress bar.** The player reports media duration and a pause-aware
+  position, so Home Assistant shows the song position as it plays. (Duration is
+  probed with ffmpeg; streams/TTS with no known length just show elapsed time.)
 
 ## How Reolink local audio works (from reolink 4.65.4 APK)
 

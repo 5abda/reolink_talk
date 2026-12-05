@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -22,6 +24,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from . import ReolinkTalkData, ReolinkTalkEntry
 from .baichuan import BaichuanError
@@ -89,6 +92,12 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
         self._session: TalkSession | None = None
         self._pause_event = asyncio.Event()
         self._pause_event.set()
+        # Playback position, so HA can draw a progress bar. _pos_accum is the
+        # seconds played before the current running segment; _pos_segment_start
+        # is monotonic() when the current (unpaused) segment began, or None when
+        # paused/idle. HA extrapolates the moving position from these.
+        self._pos_accum = 0.0
+        self._pos_segment_start: float | None = None
         self._attr_state = MediaPlayerState.IDLE
 
         self._attr_supported_features = self._BASE_FEATURES
@@ -149,6 +158,7 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
     async def async_media_pause(self) -> None:
         if self._task and not self._task.done():
             self._pause_event.clear()
+            self._freeze_position()
             self._attr_state = MediaPlayerState.PAUSED
             self.async_write_ha_state()
             # Don't let a forgotten pause hold the camera's talk session open.
@@ -161,8 +171,44 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
         if self._task and not self._task.done():
             self._cancel_pause_timer()
             self._pause_event.set()
+            self._resume_position()
             self._attr_state = MediaPlayerState.PLAYING
             self.async_write_ha_state()
+
+    # --- position (progress bar) ---------------------------------------
+    def _position_now(self) -> float:
+        pos = self._pos_accum
+        if self._pos_segment_start is not None:
+            pos += time.monotonic() - self._pos_segment_start
+        if self._attr_media_duration is not None:
+            pos = min(pos, self._attr_media_duration)
+        return pos
+
+    def _publish_position(self) -> None:
+        self._attr_media_position = int(self._position_now())
+        self._attr_media_position_updated_at = dt_util.utcnow()
+
+    def _start_position(self, duration: int | None) -> None:
+        self._attr_media_duration = duration
+        self._pos_accum = 0.0
+        self._pos_segment_start = time.monotonic()
+        self._publish_position()
+
+    def _freeze_position(self) -> None:
+        self._pos_accum = self._position_now()
+        self._pos_segment_start = None
+        self._publish_position()
+
+    def _resume_position(self) -> None:
+        self._pos_segment_start = time.monotonic()
+        self._publish_position()
+
+    def _clear_position(self) -> None:
+        self._pos_accum = 0.0
+        self._pos_segment_start = None
+        self._attr_media_duration = None
+        self._attr_media_position = None
+        self._attr_media_position_updated_at = None
 
     def _cancel_pause_timer(self) -> None:
         timer, self._pause_timer = self._pause_timer, None
@@ -254,6 +300,38 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
             with contextlib.suppress(Exception):
                 await asyncio.shield(session.close())
 
+    _DURATION_RE = re.compile(rb"Duration:\s*(\d+):(\d+):(\d+)\.(\d+)")
+
+    async def _probe_duration(self, url: str) -> int | None:
+        """Best-effort track length in seconds (for the progress bar).
+
+        Runs `ffmpeg -i <url>` with no output, which prints the input's
+        Duration to stderr and exits. Returns None for streams/TTS with no
+        known duration; playback still works, just without a total.
+        """
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                get_ffmpeg_manager(self.hass).binary,
+                "-hide_banner", "-i", url,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await asyncio.wait_for(proc.communicate(), 15)
+        except (OSError, asyncio.TimeoutError) as err:
+            _LOGGER.debug("%s: duration probe failed: %s", self.entity_id, err)
+            if proc and proc.returncode is None:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+            return None
+        match = self._DURATION_RE.search(stderr)
+        if not match:
+            return None
+        hours, minutes, seconds, centis = (int(g) for g in match.groups())
+        total = hours * 3600 + minutes * 60 + seconds + (1 if centis >= 50 else 0)
+        return total or None
+
     # --- playback -------------------------------------------------------
     async def _play(self, url: str) -> None:
         client = self._data.client
@@ -265,10 +343,12 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
                 session = await self._ensure_session()
                 cfg = session.config
                 assert cfg is not None
+                duration = await self._probe_duration(url)
                 self._attr_state = MediaPlayerState.PLAYING
                 self._attr_media_content_id = url
+                self._start_position(duration)
                 self.async_write_ha_state()
-                _LOGGER.debug("%s: streaming %s", self.entity_id, url)
+                _LOGGER.debug("%s: streaming %s (%ss)", self.entity_id, url, duration)
                 proc = await asyncio.create_subprocess_exec(
                     get_ffmpeg_manager(self.hass).binary,
                     "-hide_banner", "-loglevel", "error", "-nostdin",
@@ -311,6 +391,7 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
                         )
                 self._attr_state = MediaPlayerState.IDLE
                 self._attr_media_content_id = None
+                self._clear_position()
                 self.async_write_ha_state()
                 _LOGGER.debug("%s: clip finished, lock released", self.entity_id)
 
